@@ -270,6 +270,13 @@ function Copy-FileRobust {
                 } catch {}
             }
             if ($attempt -eq $delays.Count) {
+                # cua_node 是可选的 computer-use 组件：部分机器上其源文件 ACL 拒绝读取，
+                # robocopy 和内置引擎都复制不了。跳过不影响主程序（聊天/编程）。
+                if ($Src -match '\\cua_node\\') {
+                    Write-Warn ("可选组件 computer-use 文件无法读取/写入，跳过（不影响主程序）：{0}" -f ([System.IO.Path]::GetFileName($Dst)))
+                    $script:copySkipped += $Dst
+                    return
+                }
                 # VC 运行库被安全软件（DLL 劫持防护类策略）持续拦截时：
                 # System32 已有同名运行库则跳过，应用会自动回退加载系统副本
                 $leaf = [System.IO.Path]::GetFileName($Dst).ToLowerInvariant()
@@ -634,6 +641,13 @@ if ($mode -eq 'store-copy') {
                 if ($leafName -in @('msvcp140.dll', 'msvcp140_1.dll', 'msvcp140_2.dll', 'vcruntime140.dll', 'vcruntime140_1.dll', 'concrt140.dll')) {
                     if (Test-Path -LiteralPath (Join-Path $env:SystemRoot ("System32\" + $leafName))) { continue }
                 }
+                # 可选 computer-use 组件源文件不可读时，跳过不算缺失（不影响主程序）
+                if ($rel -match '^resources\\cua_node\\') {
+                    try {
+                        $probe = [System.IO.File]::Open($f, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+                        $probe.Dispose()
+                    } catch { continue }
+                }
                 if (-not $dstMap.ContainsKey($rel) -or $dstMap[$rel] -ne $fi.Length) {
                     Write-Warn "副本不完整：$rel"
                     $needCopy = $true
@@ -681,6 +695,13 @@ if ($mode -eq 'store-copy') {
                 $fi = New-Object System.IO.FileInfo($f)
                 $fp = $fi.FullName; if ($fp.StartsWith('\\?\')) { $fp = $fp.Substring(4) }
                 $rel = $fp.Substring($appDir.Length).TrimStart('\')
+                # 可选 computer-use 组件源不可读时跳过，不列入待补齐缺口
+                if ($rel -match '^resources\\cua_node\\') {
+                    try {
+                        $probe = [System.IO.File]::Open($f, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+                        $probe.Dispose()
+                    } catch { continue }
+                }
                 if (-not $dstMap.ContainsKey($rel) -or $dstMap[$rel] -ne $fi.Length) { $gaps += $f }
             }
         } catch { $gaps = @() }
