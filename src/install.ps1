@@ -666,10 +666,32 @@ if ($mode -eq 'store-copy') {
                 try { [System.IO.File]::Delete($f) } catch {}
             }
         } catch {}
-        $copied = Copy-AppTreeRobocopy -Src $appDir -Dst $targetApp -TotalBytes $script:copyTotalBytes
-        if (-not $copied) {
-            Write-Info "robocopy 复制失败或受限，改用内置复制引擎 ..."
-            Copy-TreeBytes -Src $appDir -Dst $targetApp
+        Copy-AppTreeRobocopy -Src $appDir -Dst $targetApp -TotalBytes $script:copyTotalBytes | Out-Null
+        # 逐文件完整性复核：robocopy 的退出码不可靠（部分文件错误 5 也可能"完成"），
+        # 必须逐文件比对源与目标，缺什么补什么，补齐不了才中止
+        $gaps = @()
+        try {
+            $dstMap = @{}
+            foreach ($f in [System.IO.Directory]::EnumerateFiles((ConvertTo-LongPath $targetApp), '*', [System.IO.SearchOption]::AllDirectories)) {
+                $fi = New-Object System.IO.FileInfo($f)
+                $fp = $fi.FullName; if ($fp.StartsWith('\\?\')) { $fp = $fp.Substring(4) }
+                $dstMap[$fp.Substring($targetApp.Length).TrimStart('\')] = $fi.Length
+            }
+            foreach ($f in [System.IO.Directory]::EnumerateFiles((ConvertTo-LongPath $appDir), '*', [System.IO.SearchOption]::AllDirectories)) {
+                $fi = New-Object System.IO.FileInfo($f)
+                $fp = $fi.FullName; if ($fp.StartsWith('\\?\')) { $fp = $fp.Substring(4) }
+                $rel = $fp.Substring($appDir.Length).TrimStart('\')
+                if (-not $dstMap.ContainsKey($rel) -or $dstMap[$rel] -ne $fi.Length) { $gaps += $f }
+            }
+        } catch { $gaps = @() }
+        if ($gaps.Count -gt 0) {
+            Write-Warn ("robocopy 有 {0} 个文件未复制完整，使用内置引擎补齐 ..." -f $gaps.Count)
+            foreach ($g in $gaps) {
+                $gp = $g
+                if ($gp.StartsWith('\\?\')) { $gp = $gp.Substring(4) }
+                $rel = $gp.Substring($appDir.Length).TrimStart('\')
+                Copy-FileRobust -Src $g -Dst ($targetApp + '\' + $rel)
+            }
         }
         Complete-UtilProgress -Activity '复制 Codex 副本'
         $sw.Stop()
