@@ -1218,12 +1218,13 @@ function Sync-ExeAsarIntegrity {
     $sha = [System.Security.Cryptography.SHA256]::Create()
     try { $newHash = -join ($sha.ComputeHash($jsonBytes) | ForEach-Object { $_.ToString('x2') }) } finally { $sha.Dispose() }
 
-    # 2) 定位 exe 内嵌记录并替换
+    # 2) 定位 exe 内嵌记录并替换（按 asar 文件名定位：新版有 app.asar + webview.asar 两条记录）
     $bytes = [System.IO.File]::ReadAllBytes($exe)
     $text = [System.Text.Encoding]::ASCII.GetString($bytes)
-    $needle = '"file":"resources\\app.asar","alg":"SHA256","value":"'
+    $leafName = [System.IO.Path]::GetFileName($AsarPath)
+    $needle = '"file":"resources\\' + $leafName + '","alg":"SHA256","value":"'
     $idx = $text.IndexOf($needle)
-    if ($idx -lt 0) { Write-Info "exe 内未发现 asar 完整性记录（该版本未启用校验），跳过。"; return }
+    if ($idx -lt 0) { Write-Info "exe 内未发现 $leafName 的完整性记录（该版本未启用校验或结构不同），跳过。"; return }
     $hashStart = $idx + $needle.Length
     $oldHash = $text.Substring($hashStart, 64)
     if ($oldHash -notmatch '^[0-9a-f]{64}$') { Write-Warn "asar 完整性记录格式异常，跳过（可能导致无法启动）。"; return }
@@ -1240,9 +1241,10 @@ function Sync-ExeAsarIntegrity {
 }
 
 function Patch-App {
-    param([string]$AppDir, [string]$Work, [switch]$NoSurgical)
-    $asar = Join-Path $AppDir 'resources\app.asar'
-    $bak = Join-Path $AppDir 'resources\app.asar.bak'
+    param([string]$AppDir, [string]$Work, [switch]$NoSurgical, [string]$AsarName = 'app.asar')
+    # 新版 Codex 把 webview 拆成独立的 webview.asar（enable_i18n 在其中），需分别打补丁
+    $asar = Join-Path $AppDir ('resources\' + $AsarName)
+    $bak = $asar + '.bak'
     if (-not (Test-Path -LiteralPath $asar)) {
         throw "未找到 $asar（复制未完成）。请重新运行本安装器。"
     }
@@ -1256,13 +1258,14 @@ function Patch-App {
         $sg = Invoke-SurgicalPatch -AsarPath $asar
         $sgSw.Stop()
         if ($sg.Success) {
+            $script:patchCritOk = $true
             Write-Ok ("快速补丁完成，耗时 {0:N1} 秒" -f $sgSw.Elapsed.TotalSeconds)
-            Write-Info "（getLocale 默认语言回退规则仅全量重打包时应用，本次跳过，不影响中文使用）"
             Sync-ExeAsarIntegrity -AppDir $AppDir -AsarPath $asar
             try { Remove-TreeLong -Path $Work } catch {}
             return
         }
         if ($sg.Already) {
+            $script:patchCritOk = $true
             Write-Ok "副本已是中文补丁状态，仅校验 exe 完整性记录。"
             Sync-ExeAsarIntegrity -AppDir $AppDir -AsarPath $asar
             try { Remove-TreeLong -Path $Work } catch {}
@@ -1277,8 +1280,8 @@ function Patch-App {
         } catch {}
     }
 
-    $extracted = Join-Path $Work 'asar-extracted'
-    Write-Info "解包 app.asar ..."
+    $extracted = Join-Path $Work ($AsarName + '-extracted')
+    Write-Info "解包 $AsarName ..."
     Expand-Asar -AsarPath $asar -OutDir $extracted -Force | Out-Null
 
     Write-Info "应用补丁规则 ..."
@@ -1290,8 +1293,7 @@ function Patch-App {
     $alreadyDone = ($totalHits -eq 0 -and $critAlready)
     # 关键规则按"组"判定：任一形态命中/已开启即视为成功（反引号与双引号形态并存）
     $critOk = @($summary | Where-Object { $_.Critical -and ($_.Hits -gt 0 -or $_.AlreadyHits -gt 0) }).Count -gt 0
-    $criticalMiss = @()
-    if (-not $critOk) { $criticalMiss = @($summary | Where-Object { $_.Critical }) }
+    if ($critOk -or $alreadyDone) { $script:patchCritOk = $true }
     foreach ($s in $summary) {
         $mark = if ($s.Hits -gt 0) { '命中' } elseif ($s.AlreadyHits -gt 0) { '已是目标状态' } else { '未命中' }
         Write-Info ("补丁[{0}] {1}（{2}）" -f $mark, $s.Desc, $s.Scope)
@@ -1303,17 +1305,15 @@ function Patch-App {
         try { Remove-TreeLong -Path $Work } catch {}
         return
     }
-    if ($criticalMiss.Count -gt 0) {
-        Write-Warn "关键补丁点未命中，当前 Codex 版本可能已变更语言机制。"
-        Write-Warn "以下为自动提取的上下文片段，可反馈给项目维护者以更新规则："
+    if (-not $critOk -and -not $alreadyDone) {
+        Write-Warn "$AsarName 未找到关键补丁点（可能由另一组件承担），上下文片段供诊断："
         foreach ($snip in (Find-LocaleContext -ExtractedDir $extracted)) {
             Write-Warn "    $snip"
         }
-        Write-Warn "界面可能仍为英文（功能不受影响）。"
     }
 
-    $newAsar = Join-Path $Work 'app.asar.new'
-    Write-Info "重新打包 app.asar（失败自动重试）..."
+    $newAsar = Join-Path $Work ($AsarName + '.new')
+    Write-Info "重新打包 $AsarName（失败自动重试）..."
     Invoke-WithRetry -What '重打包' -Action {
         New-Asar -InDir $extracted -OutPath $newAsar -OriginalAsar $asar -Force | Out-Null
     }
@@ -1321,13 +1321,9 @@ function Patch-App {
     if ($fi.Length -le 0) { throw "重打包产物为空：$newAsar" }
     Write-Ok ("重打包完成：{0:N1} MB" -f ($fi.Length / 1MB))
 
-    # 备份原始 asar（仅首次）
-    $bak = Join-Path $AppDir 'resources\app.asar.bak'
-    if (-not (Test-Path -LiteralPath $bak)) { Copy-FileBytes -Src $asar -Dst $bak }
-
     # 原子替换：先写 .tmp，校验头部，再 Move 覆盖
     $resDir = Join-Path $AppDir 'resources'
-    $tmpAsar = Join-Path $resDir 'app.asar.tmp'
+    $tmpAsar = Join-Path $resDir ($AsarName + '.tmp')
     Copy-FileBytes -Src $newAsar -Dst $tmpAsar
     $hdr = Read-AsarHeader -AsarPath $tmpAsar   # 校验
     try {
@@ -1591,13 +1587,22 @@ if ($needPatch -and $cfg -and $cfg.version -eq $version -and $cfg.schemaVersion 
 if ($needPatch) {
     $workDir = Join-Path $localizeRoot ("work-" + (Get-Date -Format 'yyyyMMddHHmmss'))
     New-Item -ItemType Directory -Force -Path $workDir | Out-Null
+    # 新版 Codex 把 webview 拆成独立的 webview.asar，需要分别打补丁
+    $script:patchCritOk = $false
+    $asarNames = @('app.asar')
+    if (Test-Path -LiteralPath (Join-Path $targetApp 'resources\webview.asar')) { $asarNames += 'webview.asar' }
     try {
-        Patch-App -AppDir $targetApp -Work $workDir -NoSurgical:$FullRepack
+        foreach ($an in $asarNames) {
+            Patch-App -AppDir $targetApp -Work $workDir -NoSurgical:$FullRepack -AsarName $an
+        }
     } catch {
         if ($_.Exception.Message -match 'space|空间|磁盘') {
             Write-Err "磁盘空间不足，补丁写入失败。清理空间后重试，或用 setx CODEX_LOCALIZE_ROOT D:\codex-localized 把工作目录换到其他盘（重开终端生效）。"
         }
         throw
+    }
+    if (-not $script:patchCritOk) {
+        Write-Warn "关键补丁点未命中，当前 Codex 版本可能已变更语言机制，界面可能仍为英文（功能不受影响）。请反馈维护者。"
     }
     # 清理旧的 work-*（只清本工具生成的）
     Get-ChildItem -LiteralPath $localizeRoot -Directory -Filter 'work*' -ErrorAction SilentlyContinue |

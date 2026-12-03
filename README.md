@@ -42,7 +42,8 @@ https://github.com/user-attachments/assets/ca00cfbd-4fa6-4249-ac17-f74320f3058d
 </div>
 
 已实测版本：**26.930.7945.0**、**26.1002.7124.0**、**26.1007.2314.0**（Microsoft Store）、
-**26.915.4065.0**、**26.1029.7803.0**、**26.1120.6357.0**（官网 MSIX 安装包）。26.1029 起字符串字面量改为双引号形态，已适配。
+**26.915.4065.0**、**26.1029.7803.0**、**26.1120.6357.0**、**26.1123.12889.0**（官网 MSIX 安装包）。
+26.1029 起字符串字面量改为双引号形态；26.1123 起 webview 拆分为独立 `webview.asar`，均已适配。
 
 ## 🚀 快速开始
 
@@ -143,6 +144,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "src\launch.ps1" -ForceUpdat
 
 ## 📝 更新日志
 
+- **v1.7.2** 适配 26.1123 的 webview.asar 拆分打包（enable_i18n 移到 webview.asar，exe 双 asar 完整性记录同步）
 - **v1.7.1** 默认语言回退改为定长 en→zh（利用新版 zh→zh-CN 归一化），快速通道也能默认中文，无需手动切换
 - **v1.7.0** 改为单文件自包含安装器/启动器（内联辅助函数，修复 ConstrainedLanguage 下 dot-source 被禁的问题）
 - **v1.6.10** cua_node（可选 computer-use 组件）源文件不可读/不可写时跳过，不再让整个安装失败；完整性检查同步豁免
