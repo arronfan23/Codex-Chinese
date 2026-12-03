@@ -1,4 +1,833 @@
-﻿#Requires -Version 5.1
+﻿# 本文件由 build.ps1 自动生成，请勿直接编辑；修改 src\*.main.ps1 或辅助文件后重新生成。
+#Requires -Version 5.1
+
+param(
+    [string]$InstallPath,
+    [string]$Language = 'zh-CN',
+    [switch]$CopyMode,
+    [switch]$NoShortcut,
+    [switch]$Silent,
+    [switch]$DryRun,
+    [switch]$Force,
+    [switch]$FullRepack,  # 跳过快速通道，强制全量解包重打包（诊断用）
+    [string]$Root   # 本地化副本根目录（默认 %USERPROFILE%\.codex\codex-localized；可用环境变量 CODEX_LOCALIZE_ROOT 覆盖）
+)
+
+# ==================== smo-banner.ps1 ====================
+<#
+.SYNOPSIS
+  SMO 像素字终端横幅（MiniMax 风格：像素块大字 + 纵向真彩渐变 + 同位置暗化错位投影）
+.DESCRIPTION
+  两种用法：
+    1) 直接运行:  powershell -File smo-banner.ps1
+    2) 作为模块:  . .\smo-banner.ps1 ; Show-SmoBanner [-TopRgb '16,217,126'] [-BottomRgb '51,102,255']
+  自动尝试开启控制台 ANSI 真彩色（Win10+ conhost / Windows Terminal），
+  无控制台（管道/重定向）或开启失败时回退 16 色方案，不会输出乱码。
+.NOTES
+  需要 PowerShell 5.1+。文件必须保存为 UTF-8 with BOM（PS 5.1 才能正确读中文）。
+#>
+
+function Show-SmoBanner {
+    param(
+        [string]$TopRgb = '16,217,126',    # 顶部颜色 R,G,B（默认鲜绿）
+        [string]$BottomRgb = '51,102,255'  # 底部颜色 R,G,B（默认亮蓝）
+    )
+
+    $smoRows = @(
+        ' ██████   ███     ███   ██████ ',
+        '██    ██  ████   ████  ██    ██',
+        '██        ██ ██ ██ ██  ██    ██',
+        ' ██████   ██  ███  ██  ██    ██',
+        '      ██  ██   █   ██  ██    ██',
+        '██    ██  ██       ██  ██    ██',
+        ' ██████   ██       ██   ██████ '
+    )
+
+    # 尝试启用 ANSI 真彩色（ENABLE_VIRTUAL_TERMINAL_PROCESSING）
+    $ansi = $false
+    try {
+        Add-Type -Namespace SmoBannerConsole -Name Native -ErrorAction Stop -MemberDefinition @"
+[System.Runtime.InteropServices.DllImport("kernel32.dll")] public static extern System.IntPtr GetStdHandle(int h);
+[System.Runtime.InteropServices.DllImport("kernel32.dll")] public static extern bool GetConsoleMode(System.IntPtr h, out int m);
+[System.Runtime.InteropServices.DllImport("kernel32.dll")] public static extern bool SetConsoleMode(System.IntPtr h, int m);
+"@
+        $stdOut = [SmoBannerConsole.Native]::GetStdHandle(-11)
+        $mode = 0
+        if ([SmoBannerConsole.Native]::GetConsoleMode($stdOut, [ref]$mode)) {
+            $ansi = [SmoBannerConsole.Native]::SetConsoleMode($stdOut, $mode -bor 0x4)
+        }
+    } catch {}
+
+    $top = $TopRgb -split ','    | ForEach-Object { [int]$_ }
+    $bot = $BottomRgb -split ',' | ForEach-Object { [int]$_ }
+    $esc = [char]27
+    $fallback16 = 'Green', 'Green', 'DarkCyan', 'Cyan', 'Cyan', 'Blue', 'Blue'
+
+    Write-Host ''
+    for ($r = 0; $r -le $smoRows.Count; $r++) {
+        # 合并本行方块与上一行的错位投影：B=方块 E=投影
+        $block = if ($r -lt $smoRows.Count) { $smoRows[$r] } else { '' }
+        $echo  = if ($r -ge 1) { $smoRows[$r - 1] } else { '' }
+        $cells = @()
+        for ($c = 0; $c -le $smoRows[0].Length; $c++) {
+            if ($c -lt $block.Length -and $block[$c] -eq [char]0x2588) { $cells += 'B' }
+            elseif ($c -ge 1 -and ($c - 1) -lt $echo.Length -and $echo[$c - 1] -eq [char]0x2588) { $cells += 'E' }
+            else { $cells += ' ' }
+        }
+
+        $rr = [Math]::Min($r, 6)
+        $gR = [int]($top[0] + ($bot[0] - $top[0]) * $rr / 6)
+        $gG = [int]($top[1] + ($bot[1] - $top[1]) * $rr / 6)
+        $gB = [int]($top[2] + ($bot[2] - $top[2]) * $rr / 6)
+
+        if ($ansi) {
+            $eR = [int]($gR * 0.38); $eG = [int]($gG * 0.38); $eB = [int]($gB * 0.38)
+            $line = '   '; $prev = ' '
+            foreach ($cell in $cells) {
+                if ($cell -ne $prev) {
+                    if ($cell -eq 'B') { $line += "$esc[38;2;${gR};${gG};${gB}m" }
+                    elseif ($cell -eq 'E') { $line += "$esc[38;2;${eR};${eG};${eB}m" }
+                    $prev = $cell
+                }
+                if ($cell -eq ' ' ) { $line += ' ' } else { $line += [char]0x2588 }
+            }
+            Write-Host ($line + "$esc[0m")
+        } else {
+            $curText = '   '; $curColor = $null
+            foreach ($cell in $cells) {
+                if ($cell -eq 'B') { $ch = [char]0x2588; $co = $fallback16[$rr] }
+                elseif ($cell -eq 'E') { $ch = [char]0x2588; $co = 'DarkBlue' }
+                else { $ch = ' '; $co = $null }
+                if ($co -ne $curColor) {
+                    if ($curColor) { Write-Host $curText -NoNewline -ForegroundColor $curColor }
+                    else { Write-Host $curText -NoNewline }
+                    $curText = ''; $curColor = $co
+                }
+                $curText += $ch
+            }
+            if ($curColor) { Write-Host $curText -ForegroundColor $curColor }
+            else { Write-Host $curText }
+        }
+    }
+    Write-Host ''
+}
+
+# 直接作为脚本运行时自动展示；被 . 引入时只定义函数
+if ($MyInvocation.InvocationName -ne '.') { Show-SmoBanner @args }
+
+
+# ==================== asar-util.ps1 ====================
+#Requires -Version 5.1
+# asar 解包/打包工具（纯 .NET，PowerShell 5.1 兼容，无第三方依赖）
+
+function Get-AsarProp {
+    param($Obj, [string]$Name)
+    if ($null -eq $Obj) { return $null }
+    $p = $Obj.PSObject.Properties[$Name]
+    if ($p) { return $p.Value }
+    return $null
+}
+
+# 长路径支持：Windows 传统 API 限 260 字符，asar 内 node_modules 嵌套很深，需 \\?\ 前缀
+function ConvertTo-LongPath {
+    param([string]$Path)
+    $full = [System.IO.Path]::GetFullPath($Path)
+    if ($full.StartsWith('\\?\')) { return $full }
+    return '\\?\' + $full
+}
+
+# 进度条节流：每 150ms 最多刷新一次
+$script:progressSw = $null
+
+# 共享 IO 缓冲区：逐文件新建 8MB 数组会导致大对象堆碎片化，
+# 在内存紧张/32 位进程里直接 OutOfMemoryException。全局共享一个，失败自动降级。
+# 注意：返回时必须用 , 前缀防 PowerShell 把 byte[] 在管道里拆成 800 万个元素。
+$script:sharedBuf8 = $null
+function Get-IoBuffer {
+    if ($null -eq $script:sharedBuf8) {
+        try { $script:sharedBuf8 = New-Object byte[] (8MB) }
+        catch {
+            try { $script:sharedBuf8 = New-Object byte[] (1MB) }
+            catch { $script:sharedBuf8 = New-Object byte[] (64KB) }
+        }
+    }
+    return ,$script:sharedBuf8
+}
+
+# CJK 字符在控制台占 2 格，按显示宽度截断，避免行尾换行把画面搞花
+function Get-DisplayWidth {
+    param([string]$s)
+    $w = 0
+    foreach ($ch in $s.ToCharArray()) { $w += $(if ([int]$ch -gt 0x2E7F) { 2 } else { 1 }) }
+    return $w
+}
+
+function Write-ThrottledProgress {
+    param([string]$Activity, [string]$Status, [double]$Percent)
+    if ($null -eq $script:progressSw) { $script:progressSw = [System.Diagnostics.Stopwatch]::StartNew() }
+    if ($script:progressSw.ElapsedMilliseconds -lt 150) { return }
+    $script:progressSw.Restart()
+    if ($Percent -lt 0) { $Percent = 0 }; if ($Percent -gt 100) { $Percent = 100 }
+    if ([Console]::IsOutputRedirected) {
+        # 无控制台（管道/重定向）：用进度流，不影响画面
+        try { Write-Progress -Activity $Activity -Status $Status -PercentComplete $Percent } catch {}
+        return
+    }
+    # 有控制台：在光标当前行用 \r 自绘进度条。
+    # 不用 Write-Progress——PS 5.1 会把它画在控制台顶部，覆盖之前输出的横幅。
+    try {
+        $winW = [Console]::WindowWidth
+        $barWidth = 20
+        $filled = [int]($barWidth * $Percent / 100)
+        # 空段用 ASCII '-'：GBK 控制台映射不出 ░ 会显示成问号（█ 在 GBK 中可用）
+        $bar = ([string][char]0x2588) * $filled + '-' * ($barWidth - $filled)
+        $line = ("  {0} [{1}] {2,5:N1}%  {3}" -f $Activity, $bar, $Percent, $Status)
+        # 按显示宽度截断到窗口宽以内（防换行）
+        $maxW = $winW - 2
+        while ((Get-DisplayWidth $line) -gt $maxW -and $line.Length -gt 0) { $line = $line.Substring(0, $line.Length - 1) }
+        $tail = $maxW - (Get-DisplayWidth $line)
+        if ($tail -gt 0) { $line += ' ' * $tail }
+        [Console]::Write("`r" + $line)
+    } catch {}
+}
+
+function Complete-UtilProgress {
+    param([string]$Activity)
+    if ([Console]::IsOutputRedirected) {
+        try { Write-Progress -Activity $Activity -Completed } catch {}
+        return
+    }
+    # 清掉进度行，把光标还给下一行
+    try {
+        $blank = ' ' * ([Math]::Max(10, [Console]::WindowWidth - 2))
+        [Console]::Write("`r" + $blank + "`r`n")
+    } catch {}
+}
+
+# 长路径安全删除目录（Remove-Item 对 >260 字符路径会失败）
+function Remove-TreeLong {
+    param([string]$Path)
+    if (-not (Test-Path -LiteralPath $Path)) { return }
+    $p = ConvertTo-LongPath $Path
+    & cmd.exe /c "rd /s /q `"$p`"" 2>$null | Out-Null
+    if (Test-Path -LiteralPath $Path) {
+        Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Read-AsarHeader {
+    param([string]$AsarPath)
+    $fs = [System.IO.File]::OpenRead($AsarPath)
+    try {
+        $br = New-Object System.IO.BinaryReader($fs)
+        $u0 = $br.ReadUInt32(); $u1 = $br.ReadUInt32(); $u2 = $br.ReadUInt32(); $u3 = $br.ReadUInt32()
+        foreach ($len in @($u3, $u2, $u1)) {
+            if ($len -le 0 -or $len -gt 256MB) { continue }
+            $fs.Seek(16, [System.IO.SeekOrigin]::Begin) | Out-Null
+            $jsonBytes = $br.ReadBytes([int]$len)
+            $json = [System.Text.Encoding]::UTF8.GetString($jsonBytes)
+            try {
+                $obj = $json | ConvertFrom-Json
+                # chromium pickle 会把头部 JSON 补零到 4 字节对齐，数据区起点 = 16 + jsonLen + pad
+                $pad = 0
+                if ($len -eq $u3) { $pad = [int]($u2 - $u3 - 4); if ($pad -lt 0 -or $pad -gt 3) { $pad = 0 } }
+                return @{ JsonLen = [long]$len; Json = $obj; DataOffset = [long](16 + $len + $pad); Pad = $pad }
+            } catch { }
+        }
+        throw "无法解析 asar 头部: $AsarPath"
+    } finally { $fs.Dispose() }
+}
+
+# 计算单个文件的 asar integrity（整文件 SHA256 + 每 4MB 块 SHA256）
+function Get-FileIntegrity {
+    param([string]$Path)
+    $blockSize = 4194304
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    $fs = [System.IO.File]::OpenRead((ConvertTo-LongPath $Path))
+    try {
+        $blocks = New-Object System.Collections.ArrayList
+        # 共享 4MB 块缓冲，避免逐文件分配导致 LOH 碎片化
+        if ($null -eq $script:sharedBuf4) { $script:sharedBuf4 = New-Object byte[] ($blockSize) }
+        $buf = $script:sharedBuf4
+        $bsha = [System.Security.Cryptography.SHA256]::Create()
+        while (($r = $fs.Read($buf, 0, $buf.Length)) -gt 0) {
+            $sha.TransformBlock($buf, 0, $r, $buf, 0) | Out-Null
+            $bsha.Initialize() | Out-Null
+            $bh = $bsha.ComputeHash($buf, 0, $r)
+            [void]$blocks.Add((-join ($bh | ForEach-Object { $_.ToString('x2') })))
+        }
+        $sha.TransformFinalBlock((New-Object byte[] 0), 0, 0) | Out-Null
+        $whole = -join ($sha.Hash | ForEach-Object { $_.ToString('x2') })
+        $bsha.Dispose()
+    } finally { $fs.Dispose(); $sha.Dispose() }
+    return [ordered]@{ algorithm = 'SHA256'; hash = $whole; blockSize = $blockSize; blocks = @($blocks.ToArray()) }
+}
+
+function Expand-Asar {
+    param([string]$AsarPath, [string]$OutDir, [switch]$Force)
+    if (Test-Path -LiteralPath $OutDir) {
+        if ($Force) {
+            $full = [System.IO.Path]::GetFullPath($OutDir).TrimEnd('\')
+            $root = [System.IO.Path]::GetPathRoot($full).TrimEnd('\')
+            if ([string]::IsNullOrWhiteSpace($full) -or $full -eq $root -or $full -ieq $env:USERPROFILE -or $full -like '*\WindowsApps\*') {
+                throw "拒绝删除危险路径: $full"
+            }
+            Remove-TreeLong -Path $full
+        } else {
+            throw "目标已存在: $OutDir（用 -Force 覆盖）"
+        }
+    }
+    New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
+    $hdr = Read-AsarHeader -AsarPath $AsarPath
+    # 预统计文件总数用于进度条（只走头部 JSON，不读数据区）
+    $script:expandTotal = 0
+    function Measure-Node { param($Node)
+        $files = Get-AsarProp $Node 'files'
+        if ($null -ne $files) { foreach ($p in $files.PSObject.Properties) { Measure-Node $p.Value }; return }
+        if (-not (Get-AsarProp $Node 'unpacked')) { $script:expandTotal++ }
+    }
+    Measure-Node $hdr.Json
+    $fs = [System.IO.File]::OpenRead($AsarPath)
+    try {
+        $script:expandedFiles = 0
+        $script:expandedBytes = [long]0
+        $script:expandedUnpacked = 0
+
+        function Walk-Node {
+            param($Node, [string]$Rel, $Stream, [long]$DataOffset, [string]$OutRoot)
+            $files = Get-AsarProp $Node 'files'
+            if ($null -ne $files) {
+                foreach ($p in $files.PSObject.Properties) {
+                    Walk-Node -Node $p.Value -Rel $(if ([string]::IsNullOrEmpty($Rel)) { $p.Name } else { Join-Path $Rel $p.Name }) -Stream $Stream -DataOffset $DataOffset -OutRoot $OutRoot
+                }
+                return
+            }
+            $unpacked = Get-AsarProp $Node 'unpacked'
+            if ($unpacked) { $script:expandedUnpacked++; return }
+            $offset = [long](Get-AsarProp $Node 'offset')
+            $size = [long](Get-AsarProp $Node 'size')
+            $outPath = Join-Path $OutRoot $Rel
+            $dir = Split-Path $outPath
+            if (-not [System.IO.Directory]::Exists($dir)) { [System.IO.Directory]::CreateDirectory((ConvertTo-LongPath $dir)) | Out-Null }
+            $Stream.Seek($DataOffset + $offset, [System.IO.SeekOrigin]::Begin) | Out-Null
+            $out = [System.IO.File]::Create((ConvertTo-LongPath $outPath))
+            try {
+                $buf = Get-IoBuffer
+                $remaining = $size
+                while ($remaining -gt 0) {
+                    $toRead = [int][Math]::Min($remaining, $buf.Length)
+                    $r = $Stream.Read($buf, 0, $toRead)
+                    if ($r -le 0) { throw "读取失败 @ $Rel" }
+                    $out.Write($buf, 0, $r)
+                    $remaining -= $r
+                    $script:expandedBytes += $r
+                }
+                $script:expandedFiles++
+            } finally { $out.Dispose() }
+            Write-ThrottledProgress -Activity '解包 app.asar' -Status ("{0}/{1} 个文件" -f $script:expandedFiles, $script:expandTotal) -Percent (100.0 * $script:expandedFiles / [Math]::Max(1, $script:expandTotal))
+        }
+
+        Walk-Node -Node $hdr.Json -Rel '' -Stream $fs -DataOffset $hdr.DataOffset -OutRoot $OutDir
+        Complete-UtilProgress -Activity '解包 app.asar'
+        Write-Output ("解包完成: 文件 {0} 个, 字节 {1:N1} MB, unpacked 标记 {2} 个" -f $script:expandedFiles, ($script:expandedBytes/1MB), $script:expandedUnpacked)
+    } finally { $fs.Dispose() }
+}
+
+function New-Asar {
+    param([string]$InDir, [string]$OutPath, [string]$OriginalAsar, [switch]$Force)
+    if ((Test-Path -LiteralPath $OutPath) -and -not $Force) { throw "输出已存在: $OutPath" }
+
+    # 收集原 asar 中 unpacked 标记的相对路径
+    $script:unpackedSet = @{}
+    if ($OriginalAsar) {
+        $ohdr = Read-AsarHeader -AsarPath $OriginalAsar
+        function Collect-Unpacked {
+            param($Node, [string]$Rel)
+            $files = Get-AsarProp $Node 'files'
+            if ($null -ne $files) {
+                foreach ($p in $files.PSObject.Properties) {
+                    $childRel = if ([string]::IsNullOrEmpty($Rel)) { $p.Name } else { Join-Path $Rel $p.Name }
+                    Collect-Unpacked -Node $p.Value -Rel $childRel
+                }
+                return
+            }
+            if (Get-AsarProp $Node 'unpacked') {
+                $sz = Get-AsarProp $Node 'size'
+                # 保留原始 integrity（unpacked 文件内容不变，哈希依旧有效）
+                $ig = Get-AsarProp $Node 'integrity'
+                $script:unpackedSet[$Rel] = @{ Size = $(if ($null -ne $sz) { [long]$sz } else { 0 }); Integrity = $ig }
+            }
+        }
+        Collect-Unpacked -Node $ohdr.Json -Rel ''
+        Write-Output ("unpacked 条目: " + $script:unpackedSet.Count)
+    }
+
+    $script:packedFiles = 0
+    $script:packedBytes = [long]0
+    $script:hashedFiles = 0
+    # 预统计文件总数用于进度条
+    $script:hashTotal = 0
+    try {
+        foreach ($f in [System.IO.Directory]::EnumerateFiles((ConvertTo-LongPath $InDir), '*', [System.IO.SearchOption]::AllDirectories)) { $script:hashTotal++ }
+    } catch {}
+
+    function Build-Node {
+        param([string]$Path, [string]$Rel)
+        $item = Get-Item -LiteralPath (ConvertTo-LongPath $Path)
+        if ($item.PSIsContainer) {
+            $children = Get-ChildItem -LiteralPath (ConvertTo-LongPath $Path) -Force
+            $files = @{}
+            foreach ($c in $children) {
+                $childRel = if ([string]::IsNullOrEmpty($Rel)) { $c.Name } else { Join-Path $Rel $c.Name }
+                $files[$c.Name] = Build-Node -Path $c.FullName -Rel $childRel
+            }
+            return @{ 'files' = $files }
+        } else {
+            $len = $item.Length
+            if ($script:unpackedSet.ContainsKey($Rel)) {
+                $entry = @{ 'size' = $len; 'unpacked' = $true }
+                $ig0 = $script:unpackedSet[$Rel].Integrity
+                if ($null -ne $ig0) { $entry['integrity'] = $ig0 }
+                return $entry
+            } else {
+                $off = $script:packedBytes
+                $script:packedBytes += $len
+                $script:packedFiles++
+                # 逐文件 integrity：Electron 开启 asar 完整性校验后读文件会核对
+                $ig = Get-FileIntegrity -Path $Path
+                $script:hashedFiles++
+                Write-ThrottledProgress -Activity '重打包 app.asar（1/2）计算文件校验' -Status ("{0}/{1} 个文件" -f $script:hashedFiles, $script:hashTotal) -Percent (100.0 * $script:hashedFiles / [Math]::Max(1, $script:hashTotal))
+                return @{ 'size' = $len; 'offset' = [string]$off; 'integrity' = $ig }
+            }
+        }
+    }
+
+    $header = Build-Node -Path $InDir -Rel ''
+    Complete-UtilProgress -Activity '重打包 app.asar（1/2）计算文件校验'
+
+    # 把 unpacked 文件条目补回头部（这些文件不在 asar 数据内，在 app.asar.unpacked）
+    # 把 unpacked 文件条目补回头部（这些文件不在 asar 数据内，在 app.asar.unpacked）
+    function Add-UnpackedEntries {
+        param($Root, [hashtable]$Map)
+        foreach ($uRel in @($Map.Keys)) {
+            $parts = $uRel -split '\\'
+            $node = $Root
+            for ($i = 0; $i -lt $parts.Count - 1; $i++) {
+                if (-not $node.ContainsKey('files')) { $node['files'] = @{} }
+                $files = $node['files']
+                $seg = $parts[$i]
+                if (-not $files.ContainsKey($seg)) { $files[$seg] = @{ 'files' = @{} } }
+                $node = $files[$seg]
+            }
+            if (-not $node.ContainsKey('files')) { $node['files'] = @{} }
+            $files = $node['files']
+            $leaf = $parts[-1]
+            if (-not $files.ContainsKey($leaf)) {
+                $entry = @{ 'size' = $Map[$uRel].Size; 'unpacked' = $true }
+                if ($null -ne $Map[$uRel].Integrity) { $entry['integrity'] = $Map[$uRel].Integrity }
+                $files[$leaf] = $entry
+            }
+        }
+    }
+    Add-UnpackedEntries -Root $header -Map $script:unpackedSet
+    $json = $header | ConvertTo-Json -Depth 100 -Compress
+    $jsonBytes = [System.Text.Encoding]::UTF8.GetBytes($json)
+
+    $out = [System.IO.File]::Create($OutPath)
+    try {
+        $bw = New-Object System.IO.BinaryWriter($out)
+        # chromium pickle 布局：头部 JSON 补零到 4 字节对齐，三个长度字段需与实际一致
+        $pad = (4 - ($jsonBytes.Length % 4)) % 4
+        $bw.Write([uint32]4)
+        $bw.Write([uint32]($jsonBytes.Length + $pad + 8))
+        $bw.Write([uint32]($jsonBytes.Length + $pad + 4))
+        $bw.Write([uint32]$jsonBytes.Length)
+        $bw.Write($jsonBytes)
+        for ($i = 0; $i -lt $pad; $i++) { $bw.Write([byte]0) }
+
+    $script:writtenBytes = [long]0
+    function Write-Data {
+        param([string]$Path, [string]$Rel, $Writer)
+        $item = Get-Item -LiteralPath (ConvertTo-LongPath $Path)
+        if ($item.PSIsContainer) {
+            foreach ($c in (Get-ChildItem -LiteralPath (ConvertTo-LongPath $Path) -Force)) {
+                $childRel = if ([string]::IsNullOrEmpty($Rel)) { $c.Name } else { Join-Path $Rel $c.Name }
+                Write-Data -Path $c.FullName -Rel $childRel -Writer $Writer
+            }
+        } else {
+            if (-not $script:unpackedSet.ContainsKey($Rel)) {
+                $in = [System.IO.File]::OpenRead((ConvertTo-LongPath $Path))
+                    try {
+                        $buf = Get-IoBuffer
+                        while (($r = $in.Read($buf,0,$buf.Length)) -gt 0) {
+                            $Writer.Write($buf,0,$r)
+                            $script:writtenBytes += $r
+                            Write-ThrottledProgress -Activity '重打包 app.asar（2/2）写入数据' -Status ("{0:N0}/{1:N0} MB" -f ($script:writtenBytes/1MB), ($script:packedBytes/1MB)) -Percent (100.0 * $script:writtenBytes / [Math]::Max([long]1, $script:packedBytes))
+                        }
+                    } finally { $in.Dispose() }
+                }
+            }
+        }
+        Write-Data -Path $InDir -Rel '' -Writer $bw
+        $bw.Flush()
+        Complete-UtilProgress -Activity '重打包 app.asar（2/2）写入数据'
+    } finally { $out.Dispose() }
+
+    $fi = Get-Item -LiteralPath $OutPath
+    Write-Output ("打包完成: {0} 个打包文件, {1:N1} MB, 输出 {2}" -f $script:packedFiles, ($fi.Length/1MB), $OutPath)
+}
+
+
+
+
+
+
+
+
+
+
+# ==================== patch-rules.ps1 ====================
+#Requires -Version 5.1
+<#
+.SYNOPSIS
+  Codex 本地化补丁规则库（多版本兼容 + 自动诊断）
+.DESCRIPTION
+  定义针对 Codex 桌面版 app.asar 内 JS 的补丁点规则。
+  每条规则 = 在指定目录范围的 *.js 中做字符串替换。
+  Critical 规则未命中 => 界面一定不会本地化，需提示用户并提供诊断片段。
+  规则按"内容"搜索，不依赖带哈希的文件名，因此跨版本仍可用。
+#>
+
+function Get-CodexPatchRules {
+    return @(
+        @{
+            Scope    = 'webview\assets'
+            Pattern  = '.get(`enable_i18n`,!1)'
+            Replace  = '.get(`enable_i18n`,!0)'
+            Already  = '.get(`enable_i18n`,!0)'
+            Desc     = '开启官方多语言开关 enable_i18n（关键，否则界面永远英文；泛化匹配，兼容变量名混淆变化）'
+            Critical = $true
+        },
+        @{
+            Scope    = 'webview\assets'
+            Pattern  = '.get("enable_i18n",!1)'
+            Replace  = '.get("enable_i18n",!0)'
+            Already  = '.get("enable_i18n",!0)'
+            Desc     = '开启官方多语言开关 enable_i18n（双引号形态，26.1029+）'
+            Critical = $true
+        },
+        @{
+            Scope    = '.vite\build'
+            Pattern  = 'getLocale():`en`'
+            Replace  = 'getLocale():`zh-CN`'
+            Already  = 'getLocale():`zh-CN`'
+            Desc     = 'getLocale 回退语言 en -> zh-CN（26.930.x 实测命中）'
+            Critical = $false
+        },
+        @{
+            Scope    = '.vite\build'
+            Pattern  = 'getLocale():"en"'
+            Replace  = 'getLocale():"zh-CN"'
+            Already  = 'getLocale():"zh-CN"'
+            Desc     = 'getLocale 回退语言 en -> zh-CN（双引号形态，26.1027+）'
+            Critical = $false
+        },
+        @{
+            Scope    = '.vite\build'
+            Pattern  = 'xte=`en`'
+            Replace  = 'xte=`zh-CN`'
+            Already  = 'xte=`zh-CN`'
+            Desc     = '默认语言 en -> zh-CN（旧版本兼容）'
+            Critical = $false
+        }
+    )
+}
+
+# 对单条规则执行补丁（Apply 为 $false 时只检测不写入）
+function Invoke-CodexPatchRule {
+    param(
+        [string]$ExtractedDir,
+        [hashtable]$Rule,
+        [switch]$Apply
+    )
+    $scopeDir = Join-Path $ExtractedDir $Rule.Scope
+    if (-not (Test-Path -LiteralPath $scopeDir)) { return @{ Hits = 0; Files = @() } }
+    $hits = 0
+    $alreadyHits = 0
+    $patchedFiles = @()
+    foreach ($js in (Get-ChildItem -LiteralPath $scopeDir -Filter '*.js' -File)) {
+        $text = [System.IO.File]::ReadAllText($js.FullName)
+        $hasPattern = $text.Contains($Rule.Pattern)
+        if (-not $hasPattern -and $Rule.Already -and $text.Contains($Rule.Already)) { $alreadyHits++ }
+        if (-not $hasPattern) { continue }
+        $hits++
+        if ($Apply) {
+            $new = $text.Replace($Rule.Pattern, $Rule.Replace)
+            if ($new -ne $text) {
+                [System.IO.File]::WriteAllText($js.FullName, $new, (New-Object System.Text.UTF8Encoding($false)))
+                $patchedFiles += $js.Name
+            }
+        } else {
+            $patchedFiles += $js.Name
+        }
+    }
+    return @{ Hits = $hits; AlreadyHits = $alreadyHits; Files = $patchedFiles }
+}
+
+# 对全部规则执行补丁，返回汇总结果
+function Invoke-CodexAllPatches {
+    param(
+        [string]$ExtractedDir,
+        [switch]$Apply
+    )
+    $rules = Get-CodexPatchRules
+    $results = @()
+    foreach ($r in $rules) {
+        $res = Invoke-CodexPatchRule -ExtractedDir $ExtractedDir -Rule $r -Apply:$Apply
+        $results += [pscustomobject]@{
+            Scope    = $r.Scope
+            Pattern  = $r.Pattern
+            Desc     = $r.Desc
+            Critical = $r.Critical
+            Hits     = $res.Hits
+            AlreadyHits = $res.AlreadyHits
+            Files    = ($res.Files -join ', ')
+        }
+    }
+    return $results
+}
+
+# 诊断：Critical 规则未命中时，在相关 JS 中提取语言相关上下文，便于维护者更新规则
+function Find-LocaleContext {
+    param([string]$ExtractedDir)
+    $roots = @('webview\assets', '.vite\build')
+    $keywords = @('enable_i18n', 'getLocale', 'locale_source', 'IntlProvider')
+    $snippets = @()
+    foreach ($r in $roots) {
+        $dir = Join-Path $ExtractedDir $r
+        if (-not (Test-Path -LiteralPath $dir)) { continue }
+        foreach ($js in (Get-ChildItem -LiteralPath $dir -Filter '*.js' -File)) {
+            $text = [System.IO.File]::ReadAllText($js.FullName)
+            foreach ($kw in $keywords) {
+                $i = $text.IndexOf($kw)
+                if ($i -ge 0) {
+                    $start = [Math]::Max(0, $i - 120)
+                    $len = [Math]::Min(360, $text.Length - $start)
+                    $snippet = $text.Substring($start, $len)
+                    $snippets += "[$($r)\$($js.Name)] ... $snippet ..."
+                    break
+                }
+            }
+        }
+    }
+    return $snippets
+}
+
+
+# ==================== surgical-patch.ps1 ====================
+#Requires -Version 5.1
+<#
+.SYNOPSIS
+  asar 外科手术式定长补丁（快速通道）
+.DESCRIPTION
+  核心补丁点是定长替换（如 enable_i18n 的 !1 -> !0），因此可以：
+    1) 流式扫描 asar 数据区，定位模式字节偏移；
+    2) 反查命中位置属于哪个文件 entry（offset/size 区间）；
+    3) 原地覆写字节（文件长度不变，所有 offset 保持有效）；
+    4) 重算该文件的 integrity（整文件 SHA256 + 4MB 分块），在头部 JSON 文本中
+       定长替换旧哈希值（64 hex 换 64 hex，头部长度不变）；
+    5) 头部哈希由 Sync-ExeAsarIntegrity 重新同步进 exe。
+  全程无需解包/重打包，秒级完成。任何一步不符合预期即返回 $false，
+  调用方回退到全量解包重打包流程。
+#>
+
+# 规则要求：Pattern 与 Replace 必须等长
+function Get-SurgicalRules {
+    return @(
+        @{
+            Pattern  = [System.Text.Encoding]::UTF8.GetBytes('.get(`enable_i18n`,!1)')
+            Replace  = [System.Text.Encoding]::UTF8.GetBytes('.get(`enable_i18n`,!0)')
+            Already  = [System.Text.Encoding]::UTF8.GetBytes('.get(`enable_i18n`,!0)')
+            Desc     = '开启官方多语言开关 enable_i18n'
+        }
+        ,@{
+            Pattern  = [System.Text.Encoding]::UTF8.GetBytes('.get("enable_i18n",!1)')
+            Replace  = [System.Text.Encoding]::UTF8.GetBytes('.get("enable_i18n",!0)')
+            Already  = [System.Text.Encoding]::UTF8.GetBytes('.get("enable_i18n",!0)')
+            Desc     = '开启官方多语言开关 enable_i18n（双引号形态，26.1029+）'
+        }
+    )
+}
+
+# 流式搜索：在流中找所有 needle 偏移（分块 + 重叠处理）
+function Find-AllOffsets {
+    param([System.IO.Stream]$Stream, [byte[]]$Needle, [long]$StartAt, [long]$EndAt)
+    $found = New-Object System.Collections.ArrayList
+    $chunkSize = 64MB
+    $buf = New-Object byte[] ($chunkSize + $Needle.Length)
+    $carry = 0
+    $pos = $StartAt
+    $needleStr = [System.Text.Encoding]::ASCII.GetString($Needle)
+    $Stream.Seek($StartAt, [System.IO.SeekOrigin]::Begin) | Out-Null
+    while ($pos -lt $EndAt) {
+        $toRead = [int][Math]::Min($chunkSize, $EndAt - $pos) + $carry
+        $read = $Stream.Read($buf, $carry, $toRead - $carry)
+        if ($read -le 0) { break }
+        $total = $carry + $read
+        $text = [System.Text.Encoding]::ASCII.GetString($buf, 0, $total)
+        $idx = 0
+        while (($idx = $text.IndexOf($needleStr, $idx)) -ge 0) {
+            $p = ($pos - $carry) + $idx
+            # 去重：完整落在上一个分块已搜索范围内的命中跳过
+            if ($pos -eq $StartAt -or ($p + $needleStr.Length) -gt $pos) { [void]$found.Add($p) }
+            $idx += $needleStr.Length
+        }
+        # 保留末尾 needle.Length-1 字节作为重叠
+        $carry = [Math]::Min($Needle.Length - 1, $total)
+        [Array]::Copy($buf, $total - $carry, $buf, 0, $carry)
+        $pos += $read
+    }
+    return $found
+}
+
+function Invoke-SurgicalPatch {
+    param([string]$AsarPath, [switch]$SkipIntegrity)
+    $rules = Get-SurgicalRules
+    foreach ($r in $rules) {
+        if ($r.Pattern.Length -ne $r.Replace.Length) { return @{ Success = $false; Already = $false; Reason = '规则非定长' } }
+    }
+
+    $fs = [System.IO.File]::Open($AsarPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+    try {
+        # ---- 1) 头部 ----
+        $br = New-Object System.IO.BinaryReader($fs)
+        $fs.Seek(0, 'Begin') | Out-Null
+        $u0 = $br.ReadUInt32(); $u1 = $br.ReadUInt32(); $u2 = $br.ReadUInt32(); $u3 = $br.ReadUInt32()
+        $jsonBytes = $br.ReadBytes([int]$u3)
+        $jsonText = [System.Text.Encoding]::UTF8.GetString($jsonBytes)
+        $pad = [int]($u2 - $u3 - 4); if ($pad -lt 0 -or $pad -gt 3) { $pad = 0 }
+        $dataOffset = [long](16 + $u3 + $pad)
+
+        # ---- 2) 从头部文本提取全部文件 entry（带 integrity 的才有 offset+hash）----
+        $rx = New-Object System.Text.RegularExpressions.Regex('"([^"]+)":\{"size":(\d+),"offset":"(\d+)","integrity":\{"algorithm":"SHA256","hash":"([0-9a-f]{64})","blockSize":(\d+),"blocks":\[([^\]]*)\]\}')
+        $entries = @()
+        foreach ($m in $rx.Matches($jsonText)) {
+            $entries += @{
+                Name       = $m.Groups[1].Value
+                Size       = [long]$m.Groups[2].Value
+                Offset     = [long]$m.Groups[3].Value
+                HashIdx    = $m.Groups[4].Index
+                Hash       = $m.Groups[4].Value
+                BlockSize  = [int]$m.Groups[5].Value
+                BlocksIdx  = $m.Groups[6].Index
+                BlocksText = $m.Groups[6].Value
+            }
+        }
+        if ($entries.Count -eq 0) { return @{ Success = $false; Already = $false; Reason = '头部无可解析 entry' } }
+
+        # ---- 3) 逐规则扫描数据区 ----
+        $fileLen = $fs.Length
+        $dirtyFiles = @{}   # entry.Index -> 新内容 buffer
+        $totalHits = 0
+        foreach ($r in $rules) {
+            $hits = Find-AllOffsets -Stream $fs -Needle $r.Pattern -StartAt $dataOffset -EndAt $fileLen
+            if ($hits.Count -eq 0) { continue }  # 该形态未命中，试下一种形态
+            $totalHits += $hits.Count
+            foreach ($absPos in $hits) {
+                $rel = $absPos - $dataOffset
+                $entry = $null
+                foreach ($e in $entries) {
+                    if ($rel -ge $e.Offset -and ($rel + $r.Pattern.Length) -le ($e.Offset + $e.Size)) { $entry = $e; break }
+                }
+                if ($null -eq $entry) { return @{ Success = $false; Already = $false; Reason = '命中位置不属于任何文件 entry' } }
+                $key = $entry.Offset
+                if (-not $dirtyFiles.ContainsKey($key)) {
+                    $content = New-Object byte[] ($entry.Size)
+                    $fs.Seek($dataOffset + $entry.Offset, 'Begin') | Out-Null
+                    $got = 0
+                    while ($got -lt $entry.Size) {
+                        $n = $fs.Read($content, $got, [int][Math]::Min(8MB, $entry.Size - $got))
+                        if ($n -le 0) { return @{ Success = $false; Already = $false; Reason = '读取文件内容失败' } }
+                        $got += $n
+                    }
+                    $dirtyFiles[$key] = @{ Entry = $entry; Content = $content }
+                }
+                # 原地覆写（定长）
+                [Array]::Copy($r.Replace, 0, $dirtyFiles[$key].Content, ($rel - $entry.Offset), $r.Replace.Length)
+            }
+        }
+        if ($totalHits -eq 0) {
+            # 所有形态均未命中：若任一"目标形态"存在，说明此前已打过补丁（幂等，秒回）
+            foreach ($r in $rules) {
+                if ($r.Already -and (Find-AllOffsets -Stream $fs -Needle $r.Already -StartAt $dataOffset -EndAt $fileLen).Count -gt 0) {
+                    return @{ Success = $false; Already = $true; Reason = '已是补丁状态' }
+                }
+            }
+            return @{ Success = $false; Already = $false; Reason = '模式未命中' }
+        }
+        if ($dirtyFiles.Count -eq 0) { return @{ Success = $false; Already = $false; Reason = '无可补丁文件' } }
+
+        # ---- 4) 内存中完成全部校验与头部手术（此阶段不写盘，失败即安全回退）----
+        if ($SkipIntegrity) {
+            # 实验/兼容模式：只改数据区，头部与 exe 保持原样（exe 签名不失效，
+            # 可绕过应用程序控制策略）。依赖 Electron 不逐文件校验 integrity。
+            foreach ($kvp in $dirtyFiles.Values) {
+                $fs.Seek($dataOffset + $kvp.Entry.Offset, 'Begin') | Out-Null
+                $fs.Write($kvp.Content, 0, $kvp.Content.Length)
+            }
+            $fs.Flush()
+            return @{ Success = $true; Already = $false; Reason = '' }
+        }
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        $jsonMod = $jsonText
+        $writePlan = @()
+        foreach ($kvp in $dirtyFiles.Values) {
+            $entry = $kvp.Entry
+            $content = $kvp.Content
+            # 重算哈希（内存 buffer）
+            $whole = -join ($sha.ComputeHash($content) | ForEach-Object { $_.ToString('x2') })
+            $bs = $entry.BlockSize
+            $newBlocks = New-Object System.Collections.ArrayList
+            for ($o = 0; $o -lt $content.Length; $o += $bs) {
+                $len = [Math]::Min($bs, $content.Length - $o)
+                $bh = $sha.ComputeHash($content, $o, $len)
+                [void]$newBlocks.Add(-join ($bh | ForEach-Object { $_.ToString('x2') }))
+            }
+            # 头部文本：整文件 hash 定长替换
+            if ($jsonMod.Substring($entry.HashIdx, 64) -ne $entry.Hash) { return @{ Success = $false; Already = $false; Reason = '头部哈希位置校验失败' } }
+            $jsonMod = $jsonMod.Substring(0, $entry.HashIdx) + $whole + $jsonMod.Substring($entry.HashIdx + 64)
+            # blocks：按顺序替换每个 64hex
+            $brx = New-Object System.Text.RegularExpressions.Regex('[0-9a-f]{64}')
+            $bmatches = $brx.Matches($jsonMod.Substring($entry.BlocksIdx, $entry.BlocksText.Length))
+            if ($bmatches.Count -ne $newBlocks.Count) { return @{ Success = $false; Already = $false; Reason = '分块数不一致' } }
+            for ($bi = 0; $bi -lt $bmatches.Count; $bi++) {
+                $pos0 = $entry.BlocksIdx + $bmatches[$bi].Index
+                $jsonMod = $jsonMod.Substring(0, $pos0) + $newBlocks[$bi] + $jsonMod.Substring($pos0 + 64)
+            }
+            $writePlan += @{ Offset = $entry.Offset; Content = $content }
+            # 注意：本函数返回值承载状态，输出必须走 Write-Host 系（Write-Output 会污染返回值）
+            Write-Host ("    外科补丁: {0}（{1:N1} MB，哈希已同步）" -f $entry.Name, ($content.Length / 1MB)) -ForegroundColor Cyan
+        }
+        $sha.Dispose()
+
+        # ---- 5) 提交：一次性写盘（数据区 + 头部）----
+        $newJsonBytes = [System.Text.Encoding]::UTF8.GetBytes($jsonMod)
+        if ($newJsonBytes.Length -ne $jsonBytes.Length) { return @{ Success = $false; Already = $false; Reason = '头部长度变化，外科不适用' } }
+        foreach ($w in $writePlan) {
+            $fs.Seek($dataOffset + $w.Offset, 'Begin') | Out-Null
+            $fs.Write($w.Content, 0, $w.Content.Length)
+        }
+        $fs.Seek(16, 'Begin') | Out-Null
+        $fs.Write($newJsonBytes, 0, $newJsonBytes.Length)
+        $fs.Flush()
+        return @{ Success = $true; Already = $false; Reason = '' }
+    } catch {
+        return @{ Success = $false; Already = $false; Reason = $_.Exception.Message }
+    } finally { $fs.Dispose() }
+}
+
+
+# ==================== install.main.ps1 ====================
 <#
 .SYNOPSIS
   Codex 桌面版本地化安装器（开源通用版）
@@ -19,17 +848,7 @@
 .PARAMETER Root         本地化副本根目录（默认 %USERPROFILE%\.codex\codex-localized；可用环境变量 CODEX_LOCALIZE_ROOT 覆盖）
 #>
 [CmdletBinding()]
-param(
-    [string]$InstallPath,
-    [string]$Language = 'zh-CN',
-    [switch]$CopyMode,
-    [switch]$NoShortcut,
-    [switch]$Silent,
-    [switch]$DryRun,
-    [switch]$Force,
-    [switch]$FullRepack,  # 跳过快速通道，强制全量解包重打包（诊断用）
-    [string]$Root   # 本地化副本根目录（默认 %USERPROFILE%\.codex\codex-localized；可用环境变量 CODEX_LOCALIZE_ROOT 覆盖）
-)
+
 
 $ErrorActionPreference = 'Stop'
 
@@ -86,11 +905,8 @@ $scriptDir    = $PSScriptRoot
 # 简单日志
 function Write-Log { param([string]$m) try { Add-Content -LiteralPath $logFile -Value ("[{0}] {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $m) -Encoding UTF8 } catch {} }
 
-# ---------- 工具 ----------
-. (Join-Path $scriptDir 'asar-util.ps1')
-. (Join-Path $scriptDir 'patch-rules.ps1')
-. (Join-Path $scriptDir 'smo-banner.ps1')
-. (Join-Path $scriptDir 'surgical-patch.ps1')
+# 注意：本文件为 install.main.ps1（主流程）。最终 install.ps1 由 build.ps1 生成：
+# 内联全部辅助函数，不点引入（dot-source 在受限语言模式下会被拒绝）。
 
 # 优先用 robocopy 复制：它是微软系统程序，受控文件夹访问/杀软默认信任，
 # 可避开对 powershell.exe 的整进程写入封锁（本机多文件连续被拦的根因）。
@@ -792,7 +1608,7 @@ Set-Content -LiteralPath $versionFile -Value $version -Encoding UTF8
 Write-Log "安装完成 version=$version"
 
 # 复制启动脚本到 localizeRoot（自包含）
-foreach ($f in @('install.ps1', 'launch.ps1', 'asar-util.ps1', 'patch-rules.ps1', 'smo-banner.ps1', 'surgical-patch.ps1')) {
+foreach ($f in @('install.ps1', 'launch.ps1')) {  # 单文件版已内联全部辅助函数，只需这两个
     $srcF = Join-Path $scriptDir $f
     if (Test-Path -LiteralPath $srcF) {
         Copy-Item -LiteralPath $srcF -Destination (Join-Path $localizeRoot $f) -Force -ErrorAction SilentlyContinue
@@ -829,3 +1645,5 @@ if (-not $Silent) {
     if ($r -match '^[yY]') { & (Join-Path $localizeRoot 'launch.cmd') }
 }
 exit 0
+
+

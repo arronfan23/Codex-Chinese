@@ -125,17 +125,25 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "src\launch.ps1" -ForceUpdat
 ```
 ├── install.cmd        # 双击安装
 ├── launch.cmd         # 手动启动本地化副本
+├── build.ps1          # 构建：把辅助文件内联成单文件 install.ps1 / launch.ps1
 ├── docs/images/       # 横幅与实测截图
 └── src/
-    ├── install.ps1        # 安装器（检测 / 复制 / 补丁 / 完整性同步 / 配置）
-    ├── launch.ps1         # 启动器（更新自动跟随 + 包身份注入启动）
+    ├── install.ps1        # 生成的单文件安装器（由 build.ps1 生成，勿直接编辑）
+    ├── launch.ps1         # 生成的单文件启动器（由 build.ps1 生成）
+    ├── install.main.ps1   # 安装器主流程（开发改这里）
+    ├── launch.main.ps1    # 启动器主流程（开发改这里）
     ├── patch-rules.ps1    # 补丁规则库（内容匹配 + 未命中自动诊断）
     ├── asar-util.ps1      # asar 解包 / 打包（纯 .NET：长路径 / 对齐 / 逐文件 integrity）
+    ├── surgical-patch.ps1 # 外科手术式定长补丁（快速通道）
     └── smo-banner.ps1     # 终端像素字渐变横幅
 ```
 
+> 注：install.ps1 / launch.ps1 为**单文件自包含**（内联全部辅助函数），
+> 在 ConstrainedLanguage（应用控制策略）环境下也能运行，不依赖 dot-source。
+
 ## 📝 更新日志
 
+- **v1.7.0** 改为单文件自包含安装器/启动器（内联辅助函数，修复 ConstrainedLanguage 下 dot-source 被禁的问题）
 - **v1.6.10** cua_node（可选 computer-use 组件）源文件不可读/不可写时跳过，不再让整个安装失败；完整性检查同步豁免
 - **v1.6.9** robocopy 后逐文件完整性复核+内置引擎补齐（修复部分文件错误 5 导致副本缺 DLL 启动报错）
 - **v1.6.8** robocopy 改用 /COPY:DT（不复制 EFS 加密属性，修复错误 6000 无法加密指定的文件）；补丁前校验 app.asar 存在
