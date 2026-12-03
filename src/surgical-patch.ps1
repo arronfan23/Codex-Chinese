@@ -29,6 +29,19 @@ function Get-SurgicalRules {
             Already  = [System.Text.Encoding]::UTF8.GetBytes('.get("enable_i18n",!0)')
             Desc     = '开启官方多语言开关 enable_i18n（双引号形态，26.1029+）'
         }
+        ,@{
+            # 默认语言回退 en -> zh：定长替换（新版有 "zh" -> "zh-CN" 归一化映射，等效中文）
+            Pattern  = [System.Text.Encoding]::UTF8.GetBytes('getLocale():`en`')
+            Replace  = [System.Text.Encoding]::UTF8.GetBytes('getLocale():`zh`')
+            Already  = [System.Text.Encoding]::UTF8.GetBytes('getLocale():`zh`')
+            Desc     = '默认语言回退 en -> zh（定长，归一化为 zh-CN）'
+        }
+        ,@{
+            Pattern  = [System.Text.Encoding]::UTF8.GetBytes('getLocale():"en"')
+            Replace  = [System.Text.Encoding]::UTF8.GetBytes('getLocale():"zh"')
+            Already  = [System.Text.Encoding]::UTF8.GetBytes('getLocale():"zh"')
+            Desc     = '默认语言回退 en -> zh（双引号形态，定长）'
+        }
     )
 }
 

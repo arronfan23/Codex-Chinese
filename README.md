@@ -143,6 +143,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "src\launch.ps1" -ForceUpdat
 
 ## 📝 更新日志
 
+- **v1.7.1** 默认语言回退改为定长 en→zh（利用新版 zh→zh-CN 归一化），快速通道也能默认中文，无需手动切换
 - **v1.7.0** 改为单文件自包含安装器/启动器（内联辅助函数，修复 ConstrainedLanguage 下 dot-source 被禁的问题）
 - **v1.6.10** cua_node（可选 computer-use 组件）源文件不可读/不可写时跳过，不再让整个安装失败；完整性检查同步豁免
 - **v1.6.9** robocopy 后逐文件完整性复核+内置引擎补齐（修复部分文件错误 5 导致副本缺 DLL 启动报错）
