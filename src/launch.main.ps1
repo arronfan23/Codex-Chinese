@@ -208,25 +208,63 @@ if (-not (Test-Path -LiteralPath $exePath)) { Write-Err "启动文件缺失：$e
 $argLine = '--no-sandbox'
 if ($lang) { $argLine = "--no-sandbox --lang=$lang" }
 Write-Info "启动：$exePath $argLine"
-# 直接启动即可：asar 修复正确后副本不需要任何包身份注入。
-# （早期"该进程没有程序包标识符"弹窗实为 asar 损坏的连带症状；
-#  Invoke-CommandInDesktopPackage 在部分机器上会 AccessViolation 原生崩溃，已弃用）
+# 启动策略：先试包身份注入（在独立子进程中，崩溃不拖垮启动器），
+# 未生效再直接启动。部分版本/机器直接启动副本会报"该进程没有程序包标识符"。
 $args = @()
 if ($argLine) { $args += $argLine }
-try {
-    Start-Process -FilePath $exePath -ArgumentList $args
-} catch {
-    if ($_.Exception.Message -match 'Application Control|应用程序控制') {
-        Write-Err "本机的应用程序控制策略（WDAC / Smart App Control / AppLocker）拦截了副本的启动。"
-        Write-Warn "原因：汉化需要修改 app.asar 并同步 exe 哈希，这会使 ChatGPT.exe 的数字签名失效；"
-        Write-Warn "开启应用控制的机器会拒绝运行签名失效的程序。这是系统安全策略，不是工具 bug。"
-        Write-Warn "解决办法（任选其一）："
-        Write-Warn "  1) Windows 11：设置 → 隐私和安全性 → Smart App Control → 关闭（关闭后不可再自动开启，请自行权衡）；"
-        Write-Warn "  2) 企业/受管机器：请管理员在 WDAC/AppLocker 策略中将以下路径加入允许列表："
-        Write-Warn "     $exePath"
-        Write-Warn "  3) 使用原版 Codex（开始菜单入口不受影响，仅界面为英文）。"
+
+function Get-CodexPackageInfo {
+    try {
+        $pkg = Get-AppxPackage -ErrorAction SilentlyContinue | Where-Object { $_.Name -match 'OpenAI.*Codex|^Codex$' } | Select-Object -First 1
+        if (-not $pkg) { return $null }
+        $appId = $null
+        try {
+            $manifest = Get-AppxPackageManifest $pkg
+            $appId = @($manifest.Package.Applications.Application)[0].Id
+        } catch {}
+        if (-not $appId) { $appId = 'App' }
+        return @{ Pfn = $pkg.PackageFamilyName; AppId = $appId }
+    } catch { return $null }
+}
+
+$started = $false
+$pinfo = Get-CodexPackageInfo
+if ($pinfo) {
+    Write-Info "尝试包身份注入启动（独立子进程，失败自动回退直接启动）..."
+    $childCmd = "Invoke-CommandInDesktopPackage -PackageFamilyName '$($pinfo.Pfn)' -AppId '$($pinfo.AppId)' -Command '$exePath' -Args '$argLine'"
+    try {
+        $cp = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', $childCmd) -PassThru -WindowStyle Hidden
+        $deadline = (Get-Date).AddSeconds(12)
+        while (-not $cp.HasExited -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
+        if (-not $cp.HasExited) { try { $cp.Kill() } catch {} }
+        Start-Sleep -Seconds 3
+        $alive = @(Get-ProcessesUnderRoots -Roots @($targetApp))
+        if ($alive.Count -gt 0) {
+            $started = $true
+            Write-Ok "已通过包身份注入启动。"
+        } else {
+            Write-Info "注入未生效，回退直接启动 ..."
+        }
+    } catch {
+        Write-Info "注入失败（$($_.Exception.Message)），回退直接启动 ..."
     }
-    throw
+}
+if (-not $started) {
+    try {
+        Start-Process -FilePath $exePath -ArgumentList $args
+    } catch {
+        if ($_.Exception.Message -match 'Application Control|应用程序控制') {
+            Write-Err "本机的应用程序控制策略（WDAC / Smart App Control / AppLocker）拦截了副本的启动。"
+            Write-Warn "原因：汉化需要修改 app.asar 并同步 exe 哈希，这会使 ChatGPT.exe 的数字签名失效；"
+            Write-Warn "开启应用控制的机器会拒绝运行签名失效的程序。这是系统安全策略，不是工具 bug。"
+            Write-Warn "解决办法（任选其一）："
+            Write-Warn "  1) Windows 11：设置 → 隐私和安全性 → Smart App Control → 关闭（关闭后不可再自动开启，请自行权衡）；"
+            Write-Warn "  2) 企业/受管机器：请管理员在 WDAC/AppLocker 策略中将以下路径加入允许列表："
+            Write-Warn "     $exePath"
+            Write-Warn "  3) 使用原版 Codex（开始菜单入口不受影响，仅界面为英文）。"
+        }
+        throw
+    }
 }
 # 启动后存活检测：副本若崩溃，明确提示（不擅自改开英文原版，
 # 免得用户误以为"汉化没生效"）

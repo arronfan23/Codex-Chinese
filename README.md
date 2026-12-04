@@ -144,6 +144,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "src\launch.ps1" -ForceUpdat
 
 ## 📝 更新日志
 
+- **v1.7.3** 启动策略：先试包身份注入（独立子进程，崩溃不拖垮启动器），未生效回退直接启动——兼容"该进程没有程序包标识符"的机器
 - **v1.7.2** 适配 26.1123 的 webview.asar 拆分打包（enable_i18n 移到 webview.asar，exe 双 asar 完整性记录同步）
 - **v1.7.1** 默认语言回退改为定长 en→zh（利用新版 zh→zh-CN 归一化），快速通道也能默认中文，无需手动切换
 - **v1.7.0** 改为单文件自包含安装器/启动器（内联辅助函数，修复 ConstrainedLanguage 下 dot-source 被禁的问题）
